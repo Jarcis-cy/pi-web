@@ -1,4 +1,4 @@
-import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
+import { getSupportedThinkingLevels } from "@earendil-works/pi-ai/compat";
 import {
   createAgentSessionFromServices,
   createAgentSessionServices,
@@ -11,6 +11,7 @@ import {
 import type { AgentSessionLike } from "./pi-types";
 import {
   subagentNotificationText,
+  requireSubagentModel,
   subagentToolDetails,
   type ResumeSubagentRequest,
   type StartSubagentRequest,
@@ -48,7 +49,6 @@ import { SubagentQueue } from "./subagent-queue";
 import { addWorktree, removeWorktree } from "./worktree";
 import { randomUUID } from "node:crypto";
 import { existsSync, writeFileSync } from "node:fs";
-import { isThinkingLevel } from "./thinking-levels";
 
 interface HostSession {
   readonly inner: AgentSessionLike;
@@ -489,41 +489,22 @@ function findSubagentModel(runtime: ModelRuntime, reference: string) {
   return matches[0];
 }
 
-/**
- * Reads a model reference as pi's `--model` does: `provider/modelId` or a bare id, optionally
- * followed by `:<thinking level>`. The whole reference is tried first, so an id that itself
- * contains a colon (`qwen3:8b`) still matches; a suffix that is no thinking level never matches.
- */
+/** Resolve the explicitly supplied model and level after the child's providers are registered. */
 export function parseSubagentModel(runtime: ModelRuntime, value: string | undefined) {
-  if (!value?.trim()) return undefined;
-  const requested = value.trim();
-  const exact = findSubagentModel(runtime, requested);
-  if (exact) return { model: exact };
-  const colon = requested.lastIndexOf(":");
-  const level = requested.slice(colon + 1);
-  if (colon > 0 && isThinkingLevel(level)) {
-    const model = findSubagentModel(runtime, requested.slice(0, colon));
-    if (model) return { model, thinkingLevel: level };
+  const { reference, level } = requireSubagentModel(value);
+  const model = findSubagentModel(runtime, reference);
+  const exact = findSubagentModel(runtime, `${reference}:${level}`);
+  if (model && exact) {
+    throw new Error(`Subagent model is ambiguous: ${reference}:${level} also names a model ID. Select another supported level for ${reference}, or append a level to the full model ID (${reference}:${level}:<level>).`);
   }
-  throw new Error(`Subagent model not found: ${requested}`);
+  if (!model) throw new Error(`Subagent model not found: ${reference}. Use provider/modelId:<level>.`);
+  return { model, thinkingLevel: level };
 }
 
-/**
- * The model the child is expected to run (the call's, else the profile's, else the parent's),
- * looked up early to size `input_files` before a worktree or child session exists (#1199). It
- * never throws: the child's model is resolved for real, and a bad reference refused, only after
- * the child's services have refreshed the shared runtime from models.json and registered its
- * extensions' providers. A reference this lookup misses leaves the files the flat limit.
- */
-function expectedSubagentModel(
-  runtime: ModelRuntime,
-  callModel: string | undefined,
-  profileModel: string | undefined,
-  parentModel: AgentSessionLike["model"],
-) {
+/** Size inputs early when possible; child extensions may change the model registry later. */
+function expectedSubagentModel(runtime: ModelRuntime, callModel: string | undefined) {
   try {
-    const reference = callModel?.trim() || profileModel?.trim();
-    return reference ? parseSubagentModel(runtime, reference)?.model : parentModel;
+    return parseSubagentModel(runtime, callModel).model;
   } catch {
     return undefined;
   }
@@ -593,6 +574,7 @@ export function createSubagentController(
   async function start(request: StartSubagentRequest): Promise<SubagentExecution> {
     const enabled = dependencies.isBuiltInSubagentsEnabled ?? isBuiltInSubagentsEnabled;
     if (!enabled()) throw new Error("Pi Web built-in sub-agents are disabled");
+    requireSubagentModel(request.model);
     const parentSessionId = request.parentContext.sessionManager.getSessionId();
     const parent = dependencies.getSession(parentSessionId);
     if (!parent?.isAlive()) throw new Error("Parent session is no longer available");
@@ -609,7 +591,7 @@ export function createSubagentController(
       // Sized by the window of the model expected to read the copy, and refused before a worktree
       // or child session exists.
       const inputFiles = loadSubagentInputFiles(parent.cwd, request.inputFiles ?? [], subagentInputLimits(
-        expectedSubagentModel(parentModelRuntime, request.model, profile.model, parent.inner.model),
+        expectedSubagentModel(parentModelRuntime, request.model),
       ));
       if (isolation === "worktree") {
         isolatedWorktree = await addWorktree(parent.cwd, `pi-web-agent-${randomUUID()}`);
@@ -703,6 +685,12 @@ export function createSubagentController(
         },
       });
 
+      // Resolve after the child's extensions refresh the model runtime, before creating a session.
+      const { model, thinkingLevel } = parseSubagentModel(parentModelRuntime, request.model);
+      const supported = getSupportedThinkingLevels(model);
+      if (!supported.includes(thinkingLevel)) {
+        throw new Error(`Subagent model ${model.provider}/${model.id} does not support thinking level ${thinkingLevel}. Supported: ${supported.join(", ")}.`);
+      }
       if (codemodeEnabled && !services.resourceLoader.getExtensions().extensions.some((extension) => extension.tools.has("codemode"))) {
         throw new Error("Code mode is unavailable: builtin:codemode was not registered");
       }
@@ -758,24 +746,11 @@ export function createSubagentController(
       sessionManager.appendCustomEntry(SUBAGENT_META_TYPE, metadata);
       sessionManager.appendSessionInfo(metadata.description);
 
-      // A `:level` suffix travels with its model. As with pi's `--thinking` over `--model x:level`,
-      // the profile's own `thinking` beats a suffix on the profile's model, while a call naming
-      // a model with a suffix chose both for this run.
-      const callModel = parseSubagentModel(parentModelRuntime, request.model);
-      const profileModel = callModel ? undefined : parseSubagentModel(parentModelRuntime, profile.model);
-      const thinking = callModel?.thinkingLevel
-        ?? profile.thinking
-        ?? profileModel?.thinkingLevel
-        ?? parent.inner.agent.state?.thinkingLevel;
-      if (thinking && !isThinkingLevel(thinking)) {
-        throw new Error(`Invalid subagent thinking level: ${thinking}`);
-      }
-      const parentModel = parent.inner.model as ReturnType<ModelRuntime["getModel"]>;
       const { session: inner } = await createAgentSessionFromServices({
         services,
         sessionManager,
-        model: (callModel ?? profileModel)?.model ?? parentModel,
-        ...(thinking ? { thinkingLevel: thinking as ThinkingLevel } : {}),
+        model,
+        thinkingLevel,
         ...subagentToolOptions({ tools: activeTools, allExtensionTools, mcp: mcpEnabled }),
       });
       persistChildSession(sessionManager);

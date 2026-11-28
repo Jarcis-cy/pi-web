@@ -14,6 +14,17 @@ import {
 import { MAX_SUBAGENT_INPUT_BYTES, MAX_SUBAGENT_INPUT_FILES } from "./subagent-input";
 import { worktreeHasUncommittedFiles } from "./worktree";
 import { errorMessage } from "./errors";
+import { isThinkingLevel } from "./thinking-levels";
+
+export function requireSubagentModel(value: string | undefined) {
+  const requested = value?.trim() ?? "";
+  const colon = requested.lastIndexOf(":");
+  const level = requested.slice(colon + 1);
+  if (colon <= 0 || !requested.slice(0, colon).trim() || !isThinkingLevel(level)) {
+    throw new Error('New subagent model is required as provider/modelId:<level>, e.g. provider/model:high; choose a supported thinking level.');
+  }
+  return { reference: requested.slice(0, colon), level };
+}
 
 export const HOST_SUBAGENT_EXTENSION_NAME = "pi-web-subagents";
 const HOST_SUBAGENT_EXTENSION_PATH = `<inline:${HOST_SUBAGENT_EXTENSION_NAME}>`;
@@ -325,7 +336,7 @@ export function createSubagentExtension(
           description: Type.String({ description: "Short activity label shown in the UI." }),
           run_in_background: Type.Optional(Type.Boolean({ description: "Return immediately and notify this session when complete." })),
           wait_timeout: waitTimeoutParameter(),
-          model: Type.Optional(Type.String({ description: 'Optional provider/modelId override. Append ":<level>" (off, minimal, low, medium, high, xhigh, max) to also set the thinking level for this run, e.g. "provider/model:high".' })),
+          model: Type.Optional(Type.String({ description: 'Required for a new subagent: provider/modelId:<level>, e.g. provider/model:high. Choose a level supported by the model. Omit for resume.' })),
           isolation: Type.Optional(Type.String({ description: 'Set to "worktree" to run the subagent in an isolated git worktree.' })),
         }),
         async execute(toolCallId, params, signal, onUpdate, ctx) {
@@ -367,6 +378,7 @@ export function createSubagentExtension(
                 throw new Error(`${creationOptions.join(", ")} only apply to new subagents. Omit them to resume the existing session, or start a new subagent.`);
               }
             }
+            if (!resume) requireSubagentModel(params.model);
             const execution = resume
               ? await runtime.resume({
                   parentContext: ctx,
