@@ -3,7 +3,7 @@
  * roster, or the effective subagent profiles in a directory without a team.
  * Reopens use the persisted prompt, independently of today's roster.
  */
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, type Stats } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync, type Stats } from "node:fs";
 import * as path from "node:path";
 import { hasParentDirectorySegment } from "./path-security";
 import { samePath } from "./paths";
@@ -117,6 +117,29 @@ export function listSessionPersonas(cwd: string): SessionPersonaChoice[] {
   return listPersonaEntries(cwd).map(({ id, label }) => ({ id, label }));
 }
 
+function isSafeSegment(value: string): boolean {
+  return Boolean(value) && !value.includes("/") && !value.includes("\\") && value !== "." && value !== "..";
+}
+
+/** True only when the legacy expert base actually holds this role and an
+ *  existing project archive for `projectName` (no symlinks followed inside). */
+export function hasLegacyProjectArchive(
+  expertBaseDir: string,
+  roleId: string,
+  projectName: string,
+): boolean {
+  const safeRole = roleId.trim();
+  const safeProject = projectName.trim();
+  if (!expertBaseDir || !isSafeSegment(safeRole) || !isSafeSegment(safeProject)) return false;
+  if (!statSync(expertBaseDir, { throwIfNoEntry: false })?.isDirectory()) return false;
+  const roleDir = path.join(expertBaseDir, safeRole);
+  if (!statEntry(roleDir)?.isDirectory() || !statEntry(path.join(roleDir, "AGENTS.md"))?.isFile()) {
+    return false;
+  }
+  if (statEntry(path.join(roleDir, "projects", safeProject))?.isDirectory()) return true;
+  return Boolean(statEntry(path.join(expertBaseDir, "_shared", "projects", safeProject))?.isDirectory());
+}
+
 export function resolveSessionPersona(cwd: string, personaId: string, expertBaseDir: () => string) {
   const key = personaId.trim().toLowerCase();
   const entry = listPersonaEntries(cwd).find(({ id }) => id.toLowerCase() === key);
@@ -126,6 +149,11 @@ export function resolveSessionPersona(cwd: string, personaId: string, expertBase
   // Only borrow the effective tool pin. The free-form profile prompt may name
   // another project's facts, so the selected team's role supplies the prompt.
   const tools = projectRole ? resolveSubagentProfile(cwd, entry.id)?.tools : entry.tools;
+  const baseDir = projectRole ? "" : expertBaseDir();
+  const projectName = path.basename(cwd);
+  const mode = !projectRole && hasLegacyProjectArchive(baseDir, entry.id, projectName)
+    ? "legacy"
+    : "bootstrap";
   return {
     persona: {
       personaId: entry.id,
@@ -134,7 +162,7 @@ export function resolveSessionPersona(cwd: string, personaId: string, expertBase
         ? buildTeamPersonaPrompt(entry.id, entry.projectDir, entry.roleDir)
         : buildPersonaAppendSystemPrompt(
             { name: entry.id, systemPrompt: entry.systemPrompt },
-            { expertBaseDir: expertBaseDir(), projectName: path.basename(cwd) },
+            { expertBaseDir: baseDir, projectName, mode },
           ),
     },
     toolNames: tools?.length ? [...tools] : undefined,
@@ -187,19 +215,41 @@ function buildTeamPersonaPrompt(id: string, projectDir: string, roleDir: string)
   return `你担任当前项目的 ${id} 角色，职责以本项目名册和角色说明为准。\n${lines.join("\n")}`;
 }
 
-/** The legacy profile's prompt and expert-memory pointer. */
+/** Prompt appendix for directories without `.team/`: either transition guidance
+ *  for an existing legacy project archive, or `.team/` bootstrap guidance for a
+ *  brand-new project (never steering new projects into the legacy directory). */
 export function buildPersonaAppendSystemPrompt(
   profile: { name: string; systemPrompt: string },
-  options: { expertBaseDir: string; projectName: string },
+  options: { expertBaseDir: string; projectName: string; mode?: "legacy" | "bootstrap" },
 ): string {
+  const mode = options.mode ?? "legacy";
+  if (mode === "bootstrap") {
+    const bootstrapBlock = profile.name === "router"
+      ? [
+          "",
+          "--- 项目团队尚未初始化（.team）---",
+          "当前项目还没有 `.team/` 目录，也不属于旧专家目录过渡项目——不要在旧专家目录里为本项目新建任何档案。",
+          "- 如果用户要求为本项目初始化专家团队、建队或启用 `agent-crew`：先快速了解当前仓库结构，按 `agent-crew` 技能与用户确认角色编制和 `.team/` 是否本地忽略（公网仓库建议写入 `.git/info/exclude`），再在当前项目下用 `crew init --with-memloom`、`crew role add`、`crew brief --write`、`crew check` 完成建队。",
+          "- 如果用户只是先沟通或探索，直接围绕当前项目正常协作即可，按需再建议建队。",
+          "",
+        ].join("\n")
+      : [
+          "",
+          "--- 项目团队尚未初始化（.team）---",
+          "当前项目还没有 `.team/` 目录，也不属于旧专家目录过渡项目——不要在旧专家目录里为本项目新建任何档案。",
+          "直接专注完成本次任务即可；如果用户希望为本项目建立长期专家团队，请按 `agent-crew` 技能在当前项目初始化 `.team/`（通常建议先由总台 `router` 统筹角色编制）。",
+          "",
+        ].join("\n");
+    return `${profile.systemPrompt.trim()}\n${bootstrapBlock}`;
+  }
+
   const memoryBlock = [
     "",
-    "--- 专家记忆区 ---",
-    `你的身份与规则底座：${options.expertBaseDir}/${profile.name}/AGENTS.md（开工必读——职责边界、inbox 交接、收工流程都在该文件；不要把它误解为工作目录仓库里的 AGENTS.md）。`,
+    "--- 过渡期旧专家记忆区 ---",
+    `你的身份与规则底座：${options.expertBaseDir}/${profile.name}/AGENTS.md（开工必读——职责边界、交接与收工流程都在该文件；不要把它误解为工作目录仓库里的 AGENTS.md）。`,
     `你的专家记忆区：${options.expertBaseDir}/${profile.name}/projects/${options.projectName}/STATE.md`,
-    "开工先读它；文件或目录不存在时，按你人设中关于项目层的规则初始化一套",
-    `（STATE/LOG/DECISIONS/refs 建在 ${options.expertBaseDir}/${profile.name}/projects/${options.projectName}/ 下）。`,
     `跨项目经验记入 ${options.expertBaseDir}/${profile.name}/CRAFT.md（每条一行并标注来源项目）。`,
+    "日常延续旧项目工作时先读上述旧档案；如果用户要求为本项目启用 `agent-crew`、初始化或迁移到 `.team/`，请改走 `agent-crew` 技能在当前项目建立 `.team/`，不要再往旧目录里新建项目档案。",
     "",
   ].join("\n");
   return `${profile.systemPrompt.trim()}\n${memoryBlock}`;
