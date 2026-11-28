@@ -9,7 +9,7 @@ import * as path from "node:path";
 import { readFileSync } from "node:fs";
 import { startRpcSession } from "@/lib/rpc-manager";
 import { resolveSubagentProfile } from "@/lib/subagents";
-import { buildPersonaAppendSystemPrompt } from "@/lib/persona-session";
+import { buildPersonaAppendSystemPrompt, resolveProjectTeamPersona } from "@/lib/persona-session";
 import { cwdMissingBody } from "@/lib/missing-cwd";
 
 const THINKING_LEVELS = new Set<ThinkingLevel>(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
@@ -87,6 +87,7 @@ export async function POST(req: Request) {
         appendSystemPrompt: buildPersonaAppendSystemPrompt(profile, {
           expertBaseDir: personaExpertBaseDir(),
           projectName: path.basename(cwd),
+          team: resolveProjectTeamPersona(cwd, profile.name),
         }),
       };
       // The persona's tool whitelist applies unless the caller pinned tools.
