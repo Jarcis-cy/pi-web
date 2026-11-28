@@ -4,29 +4,11 @@ import { existsSync } from "fs";
 import { randomUUID } from "crypto";
 import { allowFileRoot, cwdAccessRefusal } from "@/lib/file-access";
 import { invalidateSessionListCache } from "@/lib/session-reader";
-import * as os from "node:os";
-import * as path from "node:path";
-import { readFileSync } from "node:fs";
 import { startRpcSession } from "@/lib/rpc-manager";
 import { resolveSessionPersona } from "@/lib/persona-session";
 import { cwdMissingBody } from "@/lib/missing-cwd";
 import { isThinkingLevel } from "@/lib/thinking-levels";
 import { errorMessage } from "@/lib/errors";
-
-
-/** Expert memory base dir: the memory plugin's configured expertBaseDir when
- *  present, else <agentRoot>/experts. Wrong bases degrade gracefully (the
- *  appended prompt says to self-initialize when the path is missing). */
-function personaExpertBaseDir(): string {
-  const agentRoot = process.env.PI_CODING_AGENT_DIR ?? path.join(os.homedir(), ".pi", "agent");
-  try {
-    const config = JSON.parse(readFileSync(path.join(agentRoot, "hermes-memory-config.json"), "utf-8")) as { expertBaseDir?: string };
-    if (typeof config.expertBaseDir === "string" && config.expertBaseDir) return config.expertBaseDir;
-  } catch {
-    // no config or unreadable: fall through to the default
-  }
-  return path.join(agentRoot, "experts");
-}
 
 function parseThinkingLevel(value: unknown): ThinkingLevel | undefined {
   if (value === undefined) return undefined;
@@ -80,7 +62,7 @@ export async function POST(req: Request) {
           ...(commandType === "prompt" ? { code: "prompt_rejected", accepted: false } : {}),
         }, { status: refused.status });
       }
-      identity = resolveSessionPersona(cwd, personaId, personaExpertBaseDir);
+      identity = resolveSessionPersona(cwd, personaId);
       if (!identity) throw new Error(`Unknown persona: ${personaId}`);
     }
     // An explicitly pinned empty array (Chat only) also wins over the persona.
