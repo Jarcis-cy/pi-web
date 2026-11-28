@@ -913,8 +913,8 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
       onModelChange={handleModelChange}
       modelSwitching={modelSwitching}
       personaOptions={personaOptions}
-      selectedPersonaId={isNew ? newSessionPersonaId : (sessionPersona?.id ?? null)}
-      personaFallbackLabel={sessionPersona?.displayName}
+      selectedPersonaId={newSessionPersonaId}
+      currentSessionPersonaLabel={isNew ? undefined : sessionPersona?.displayName ?? null}
       onPersonaChange={setNewSessionPersona}
       defaultModel={defaultModel}
       onSetDefaultModel={handleSetDefaultModel}

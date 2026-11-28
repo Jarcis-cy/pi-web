@@ -2,14 +2,13 @@ import { NextResponse } from "next/server";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { existsSync } from "fs";
 import { randomUUID } from "crypto";
-import { allowFileRoot } from "@/lib/file-access";
+import { allowFileRoot, cwdAccessRefusal } from "@/lib/file-access";
 import { invalidateSessionListCache } from "@/lib/session-reader";
 import * as os from "node:os";
 import * as path from "node:path";
 import { readFileSync } from "node:fs";
 import { startRpcSession } from "@/lib/rpc-manager";
-import { resolveSubagentProfile } from "@/lib/subagents";
-import { buildPersonaAppendSystemPrompt, resolveProjectTeamPersona } from "@/lib/persona-session";
+import { resolveSessionPersona } from "@/lib/persona-session";
 import { cwdMissingBody } from "@/lib/missing-cwd";
 import { isThinkingLevel } from "@/lib/thinking-levels";
 import { errorMessage } from "@/lib/errors";
@@ -70,37 +69,32 @@ export async function POST(req: Request) {
     }
     const explicitThinkingLevel = parseThinkingLevel(thinkingLevel);
 
-    // Persona: start the session AS one of the user's Agent definitions. The
-    // definition's prompt is appended to the system prompt (plus an
-    // expert-memory pointer); the choice is persisted with the session.
-    let persona: { personaId: string; displayName: string; appendSystemPrompt: string } | undefined;
-    let personaToolNames: string[] | undefined;
+    // Only a fresh, explicit identity selection consults the current roster.
+    let identity: ReturnType<typeof resolveSessionPersona>;
     if (personaId !== undefined && personaId !== null && personaId !== "") {
       if (typeof personaId !== "string") throw new Error("personaId must be a string");
-      const profile = resolveSubagentProfile(cwd, personaId);
-      if (!profile) throw new Error(`Unknown persona: ${personaId}`);
-      persona = {
-        personaId: profile.name,
-        displayName: profile.displayName || profile.name,
-        appendSystemPrompt: buildPersonaAppendSystemPrompt(profile, {
-          expertBaseDir: personaExpertBaseDir(),
-          projectName: path.basename(cwd),
-          team: resolveProjectTeamPersona(cwd, profile.name),
-        }),
-      };
-      // The persona's tool whitelist applies unless the caller pinned tools.
-      if (!toolNames && profile.tools.length > 0) personaToolNames = [...profile.tools];
+      const refused = await cwdAccessRefusal(cwd);
+      if (refused) {
+        return NextResponse.json({
+          ...await refused.json(),
+          ...(commandType === "prompt" ? { code: "prompt_rejected", accepted: false } : {}),
+        }, { status: refused.status });
+      }
+      identity = resolveSessionPersona(cwd, personaId, personaExpertBaseDir);
+      if (!identity) throw new Error(`Unknown persona: ${personaId}`);
     }
+    // An explicitly pinned empty array (Chat only) also wins over the persona.
+    const selectedTools = toolNames ?? identity?.toolNames;
 
     // Must be unique per request: startRpcSession coalesces concurrent callers
     // that share a key onto one session. Date.now() (ms resolution) collides for
     // requests in the same millisecond, merging two new sessions into one.
     const tempKey = `__new__${randomUUID()}`;
     const { session, realSessionId } = await startRpcSession(tempKey, "", cwd, {
-      ...(toolNames ?? personaToolNames ? { toolNames: toolNames ?? personaToolNames } : {}),
+      ...(selectedTools ? { toolNames: selectedTools } : {}),
       ...(provider && modelId ? { initialModel: { provider, modelId } } : {}),
       ...(explicitThinkingLevel ? { thinkingLevel: explicitThinkingLevel } : {}),
-      ...(persona ? { persona } : {}),
+      ...(identity ? { persona: identity.persona } : {}),
     });
 
     // Keep the files-route allowed-roots cache (see app/api/files/[...path]/route.ts)

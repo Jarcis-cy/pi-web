@@ -86,8 +86,8 @@ interface Props {
   /** Persona (session identity) for the NEXT new session; null = normal session. */
   personaOptions?: { id: string; label: string }[] | null;
   selectedPersonaId?: string | null;
-  /** Label when the value has no matching option (e.g. persona list not loaded yet). */
-  personaFallbackLabel?: string | null;
+  /** The historical session's recorded label; null = no identity, undefined = new composer. */
+  currentSessionPersonaLabel?: string | null;
   onPersonaChange?: (id: string | null) => void;
   /** The model new sessions start with, starred in the model selector. */
   defaultModel?: { provider: string; modelId: string } | null;
@@ -889,7 +889,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   defaultModel, onSetDefaultModel,
   onCompact, onAbortCompaction, isCompacting, compactError, onDismissCompactError, compactResult, toolPreset, onToolPresetChange,
   thinkingLevel, isAutoThinkingSelection = false, onThinkingLevelChange, availableThinkingLevels, thinkingLevelMap,
-  personaOptions = null, selectedPersonaId = null, personaFallbackLabel = null, onPersonaChange,
+  personaOptions = null, selectedPersonaId = null, currentSessionPersonaLabel, onPersonaChange,
   savedDefaultThinkingLevel, onSetDefaultThinkingLevel,
   retryInfo, queuedMessages, inputHistory = [], onRecallQueue,
   slashCommands, slashCommandsLoading, onLoadSlashCommands, onGetArgumentCompletions,
@@ -3345,11 +3345,12 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                 onShowAll={onLoadAllModels}
               />
             )}
-            {personaOptions && personaOptions.length > 0 && onPersonaChange && (
+            {(personaOptions || currentSessionPersonaLabel) && onPersonaChange && (
               <PersonaSelector
+                key={cwd}
                 options={personaOptions}
                 value={selectedPersonaId}
-                fallbackLabel={personaFallbackLabel}
+                currentSessionLabel={currentSessionPersonaLabel}
                 onChange={onPersonaChange}
               />
             )}
@@ -3778,10 +3779,10 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
 /** Identity picker for the NEXT new session: start it as one of the user's
  *  Agent definitions (persona), or as a normal session. Sits next to the
  *  model selector; switching identity does not touch the current session. */
-function PersonaSelector({ options, value, fallbackLabel, onChange }: {
-  options: { id: string; label: string }[];
+function PersonaSelector({ options, value, currentSessionLabel, onChange }: {
+  options: { id: string; label: string }[] | null;
   value: string | null;
-  fallbackLabel?: string | null;
+  currentSessionLabel?: string | null;
   onChange: (id: string | null) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -3794,15 +3795,18 @@ function PersonaSelector({ options, value, fallbackLabel, onChange }: {
     document.addEventListener("mousedown", onDocClick);
     return () => document.removeEventListener("mousedown", onDocClick);
   }, [open]);
-  const current = options.find((option) => option.id === value)
-    ?? (value ? { id: value, label: fallbackLabel || value } : null);
+  const isHistory = currentSessionLabel !== undefined;
+  const label = isHistory ? currentSessionLabel : options?.find((option) => option.id === value)?.label;
+  const title = isHistory
+    ? `当前身份：${currentSessionLabel ?? "无身份"}。下拉仅设置下一次新会话。`
+    : "新会话以哪个身份启动";
   const buttonStyle: CSSProperties = {
     height: 26,
     padding: "0 7px",
     border: "1px solid var(--border)",
     borderRadius: 5,
-    background: current ? "var(--accent-dim, var(--bg-panel))" : "var(--bg)",
-    color: current ? "var(--accent, var(--text))" : "var(--text-muted)",
+    background: label ? "var(--accent-dim, var(--bg-panel))" : "var(--bg)",
+    color: label ? "var(--accent, var(--text))" : "var(--text-muted)",
     fontSize: 12,
     cursor: "pointer",
     whiteSpace: "nowrap",
@@ -3829,6 +3833,10 @@ function PersonaSelector({ options, value, fallbackLabel, onChange }: {
     zIndex: 60,
   };
   const itemStyle = (active: boolean): CSSProperties => ({
+    display: "block",
+    width: "100%",
+    border: 0,
+    textAlign: "left",
     padding: "6px 9px",
     borderRadius: 5,
     cursor: "pointer",
@@ -3842,34 +3850,42 @@ function PersonaSelector({ options, value, fallbackLabel, onChange }: {
       <button
         type="button"
         style={buttonStyle}
-        title="新会话以哪个身份启动（不影响当前会话）"
+        title={title}
+        aria-label={title}
+        aria-expanded={Boolean(options && open)}
+        disabled={!options}
         onClick={() => setOpen((was) => !was)}
       >
         <span aria-hidden style={{ flex: "0 0 auto" }}>☺</span>
         <span style={{
-          maxWidth: current ? 74 : 40,
+          maxWidth: label ? 74 : 40,
           overflow: "hidden",
           textOverflow: "ellipsis",
         }}>
-          {current ? current.label : "身份"}
+          {label || "身份"}
         </span>
       </button>
-      {open && (
+      {open && options && (
         <div style={menuStyle}>
-          <div
+          {isHistory && <div style={{ padding: "6px 9px", fontSize: 12, color: "var(--text-muted)" }}>仅设置下一次新会话</div>}
+          <button
+            type="button"
+            aria-pressed={value === null}
             style={itemStyle(value === null)}
             onClick={() => { onChange(null); setOpen(false); }}
           >
             无身份（普通会话）
-          </div>
+          </button>
           {options.map((option) => (
-            <div
+            <button
               key={option.id}
+              type="button"
+              aria-pressed={option.id === value}
               style={itemStyle(option.id === value)}
               onClick={() => { onChange(option.id); setOpen(false); }}
             >
               {option.label}
-            </div>
+            </button>
           ))}
         </div>
       )}

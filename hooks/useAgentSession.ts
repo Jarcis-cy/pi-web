@@ -43,6 +43,7 @@ import {
   type SessionLeaseReply,
 } from "@/lib/agent-event-connection";
 import { HIDDEN_PAGE_GRACE_MS } from "@/hooks/usePageHidden";
+import { useProjectPersonas } from "@/hooks/useProjectPersonas";
 import type { DebugClientLease, DebugClientSession, DebugEventConnectionSnapshot, DebugStreamCloseReason } from "@/lib/debug-types";
 import { pageId, peekPageId, trackEventSource } from "@/lib/page-debug";
 import type { TranslationParams } from "@/lib/i18n/types";
@@ -130,8 +131,6 @@ type AgentStateResponse = {
   extensionStatuses?: ExtensionStatusItem[];
   extensionWidgets?: ExtensionWidgetItem[];
   queuedMessages?: { steering?: string[]; followUp?: string[] } | null;
-  /** The session's own persona (identity), from its persisted metadata. */
-  persona?: { id: string; displayName: string } | null;
 };
 
 export interface QueuedMessages {
@@ -514,49 +513,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const [toolPreset, setToolPreset] = useState<ToolPreset>(CONFIGURED_TOOL_PRESET);
   const [newSessionThinkingLevel, setNewSessionThinkingLevel] = useState<ConcreteThinkingLevel | null>(() => initialChoices?.thinkingLevel ?? null);
   const [newSessionDefaultThinkingLevel, setNewSessionDefaultThinkingLevel] = useState<ConcreteThinkingLevel | null>(null);
-  // Persona (session identity): pending id for the NEXT new session (persisted
-  // so a refresh keeps the choice) + the OPEN session's own persona (read back
-  // from its metadata, so switching sessions and back shows each one's identity).
-  const [newSessionPersonaId, setNewSessionPersonaIdState] = useState<string | null>(() => {
-    try {
-      return window.localStorage.getItem("pi-web:newSessionPersonaId") || null;
-    } catch {
-      return null;
-    }
-  });
-  const [sessionPersona, setSessionPersona] = useState<{ id: string; displayName: string } | null>(null);
-  const [personaOptions, setPersonaOptions] = useState<{ id: string; label: string }[] | null>(null);
-  const newSessionPersonaIdRef = useRef<string | null>(newSessionPersonaId);
-  const setNewSessionPersona = useCallback((id: string | null) => {
-    newSessionPersonaIdRef.current = id;
-    setNewSessionPersonaIdState(id);
-    try {
-      if (id) window.localStorage.setItem("pi-web:newSessionPersonaId", id);
-      else window.localStorage.removeItem("pi-web:newSessionPersonaId");
-    } catch {
-      // storage unavailable: selection still works for this page life
-    }
-  }, []);
-  // Profiles follow the effective cwd (a new-session draft OR the open session):
-  // the picker must stay visible while browsing existing sessions, because it
-  // configures the NEXT new session.
-  const personaProfilesCwd = newSessionCwd ?? session?.cwd ?? null;
-  useEffect(() => {
-    if (!personaProfilesCwd) return;
-    let cancelled = false;
-    fetch(`/api/subagents/profiles?cwd=${encodeURIComponent(personaProfilesCwd)}`)
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: { profiles?: { name: string; displayName: string; enabled?: boolean; description?: string }[] } | null) => {
-        if (cancelled || !data?.profiles) return;
-        setPersonaOptions(data.profiles
-          .filter((profile) => profile.enabled !== false)
-          .map((profile) => ({ id: profile.name, label: profile.displayName || profile.name })));
-      })
-      .catch(() => {
-        if (!cancelled) setPersonaOptions(null);
-      });
-    return () => { cancelled = true; };
-  }, [personaProfilesCwd]);
+  const { personaOptions, newSessionPersonaId, setNewSessionPersona, getNewSessionPersonaId } =
+    useProjectPersonas(session?.cwd ?? newSessionCwd, isNew);
+  const sessionPersona = data?.sessionId === session?.id ? data?.context.persona ?? null : null;
   const [savedDefaultThinkingLevel, setSavedDefaultThinkingLevel] = useState<ConcreteThinkingLevel | null>(null);
   const [currentThinkingOverride, setCurrentThinkingOverride] = useState<ConcreteThinkingLevel | null>(null);
   const [liveThinkingLevel, setLiveThinkingLevel] = useState<ConcreteThinkingLevel | null>(null);
@@ -1012,7 +971,6 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       if (!includeState && d.context.thinkingLevel && d.context.thinkingLevel !== "off") {
         setLiveThinkingLevel(asConcreteThinkingLevel(d.context.thinkingLevel));
       }
-      setSessionPersona(d.context.persona ?? null);
 
       messagesLoaded = true;
       if (afterRun && readSeq > deferredBashReadSeqRef.current) setPendingBash((pending) => (pending?.result ? null : pending));
@@ -1032,7 +990,6 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         if (liveState) {
           applyLiveUsage(liveState, sid, runId, usageRequestId);
           if (liveState.systemPrompt !== undefined) setSystemPrompt(liveState.systemPrompt ?? null);
-          if (liveState.persona !== undefined) setSessionPersona(liveState.persona ?? null);
           if (liveState.extensionStatuses !== undefined) setExtensionStatuses(liveState.extensionStatuses ?? []);
           if (liveState.extensionWidgets !== undefined) setExtensionWidgets(liveState.extensionWidgets ?? []);
           if (liveState.queuedMessages !== undefined) setQueuedMessages(normalizeQueuedMessages(liveState.queuedMessages));
@@ -1178,7 +1135,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     const promise = (async () => {
       // Only send explicit user overrides. The server resolves the current
       // enabledModels scope atomically with AgentSession construction.
-      const personaId = newSessionPersonaIdRef.current;
+      const personaId = getNewSessionPersonaId(newSessionCwd);
       const selectedModel = newSessionModelOverrideRef.current;
       const selectedThinkingLevel = thinkingLevelOverrideRef.current;
       if (selectedModel) setPendingModel(selectedModel);
@@ -1225,7 +1182,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     } finally {
       ensuringNewSessionRef.current = null;
     }
-  }, [applyNewSessionStartState, isNew, newSessionCwd, toolPreset]);
+  }, [applyNewSessionStartState, getNewSessionPersonaId, isNew, newSessionCwd, toolPreset]);
 
   // Opening the System or Tools panel may initialize an otherwise dormant
   // session. This is deliberately a non-prompt command: it creates no message
@@ -3563,6 +3520,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
             summaryTree: currentData.tree,
             thinkingLevel: currentData.context.thinkingLevel,
             model: currentData.context.model,
+            persona: currentData.context.persona,
             stats: currentData.stats,
             totalActiveMs: currentData.totalActiveMs,
             loadedEntryIds: entryIdsRef.current,
