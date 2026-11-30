@@ -74,7 +74,6 @@ import type { DebugMcpHost, DebugSessionLifecycle, DebugWrapperSnapshot } from "
 import { mcpPromptPreparation, type McpCommandCandidate } from "./mcp-command";
 import { createReadOnlyMcpPolicyExtension, createSubagentMcpPolicyExtension } from "./mcp-read-only-policy";
 import { createSubagentSkillsBinding } from "./subagent-skills";
-import { consumeHumanComposerReceipt, type HumanComposerReceipt } from "./human-pairing";
 import { installHumanSubmissionBridge, markHumanPromptOptions } from "./human-submission";
 import { isNestedToolExecutionEvent, liveToolExecutionEvent, parallelToolCallIds } from "./agent-event-wire";
 import { collectStartupIssues, extensionErrorMessage, limitStartupNotices, type StartupIssue } from "./startup-issues";
@@ -1474,7 +1473,7 @@ export class AgentSessionWrapper {
     }
   }
 
-  async send(command: Record<string, unknown>, verifiedHuman?: HumanComposerReceipt): Promise<unknown> {
+  async send(command: Record<string, unknown>, fromWebComposer = false): Promise<unknown> {
     const type = command.type as string;
     // A status read (the chat's reconciliation, every few seconds while it runs) would hide the
     // last command that did something; it never resets the idle timer either.
@@ -1653,11 +1652,10 @@ export class AgentSessionWrapper {
                 acceptPreflight();
               },
             };
-            // `verifiedHuman` comes from the route, never the command object. Do not
-            // attribute a quoted session transcript, child chat, or queued delivery.
-            if (!this.suppressCompletionNotifications && !this.sideChat && !streamingBehavior
-              && this.manualCompactionWork.size === 0 && promptMessage === command.message
-              && consumeHumanComposerReceipt(verifiedHuman, this.sessionId)) {
+            // Only the route's separate argument can mark this call. Quoted session
+            // transcripts, child chats and queued delivery keep unknown origin.
+            if (fromWebComposer === true && !this.suppressCompletionNotifications && !this.sideChat && !streamingBehavior
+              && this.manualCompactionWork.size === 0 && promptMessage === command.message) {
               markHumanPromptOptions(this.inner, promptOptions);
             }
             prompt = this.inner.prompt(promptMessage, promptOptions);

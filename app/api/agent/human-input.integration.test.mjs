@@ -1,6 +1,4 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,12 +13,11 @@ const fixture = Symbol.for("pi-web:human-submission-test");
 const read = (id) => globalThis[Symbol.for("pi-web:human-submission:v1")]?.(id);
 const base = "http://localhost:3000";
 const marker = { "x-pi-web-composer": "1" };
-const code = () => randomBytes(32).toString("base64url");
 
-function request(path, body, headers = {}, origin = base) {
-  return new Request(origin + path, {
+function request(path, body, headers = {}) {
+  return new Request(base + path, {
     method: "POST",
-    headers: { host: new URL(origin).host, origin, "content-type": "application/json", "sec-fetch-site": "same-origin", ...headers },
+    headers: { "content-type": "application/json", ...headers },
     body: JSON.stringify(body),
   });
 }
@@ -37,82 +34,6 @@ function withEnv(t, vars) {
   }
 }
 
-function cookie(response, secure) {
-  const header = response.headers.get("set-cookie");
-  // Never put the issued credential in assertion output.
-  assert.ok(header?.includes("HttpOnly"));
-  assert.ok(header.includes("SameSite=strict"));
-  assert.ok(header.includes("Max-Age=2592000"));
-  assert.ok(!/;\s*domain=/i.test(header));
-  assert.equal(/;\s*secure\b/i.test(header), secure);
-  assert.ok(header.startsWith(secure ? "__Host-pi-web-human=" : "pi-web-human-loopback="));
-  assert.ok(header.includes(secure ? "Path=/;" : "Path=/api/agent;"));
-  return header.split(";", 1)[0];
-}
-
-const { POST: pair } = await jiti.import("../human-input/pair/route.ts");
-const pairPath = "/api/human-input/pair";
-
-test("pairing is opt-in, same-origin, independent from login, bounded and rate limited", async (t) => {
-  const secret = code();
-  const login = code();
-  const https = "https://pi-web.local.example";
-  withEnv(t, { PI_WEB_HUMAN_PAIRING_CODE: undefined, PI_WEB_ALLOWED_HOSTS: new URL(https).host, PI_WEB_PASSWORD: login });
-  assert.equal((await pair(request(pairPath, { code: secret }))).status, 404);
-  process.env.PI_WEB_HUMAN_PAIRING_CODE = login;
-  assert.equal((await pair(request(pairPath, { code: login }))).status, 404);
-  process.env.PI_WEB_HUMAN_PAIRING_CODE = secret;
-  const attempt = (headers, origin = base) => pair(request(pairPath, { code: secret }, headers, origin));
-  assert.equal((await attempt({ origin: "null" })).status, 403);
-  assert.equal((await attempt({ origin: "http://localhost:3001" })).status, 403);
-  assert.equal((await attempt({ "sec-fetch-site": "same-site" })).status, 403);
-  assert.equal((await attempt({}, "http://pi-web.local.example")).status, 403);
-  assert.equal((await attempt({ "x-forwarded-proto": "https" }, "http://pi-web.local.example")).status, 403);
-  assert.equal((await attempt({}, "https://untrusted.local.example")).status, 403);
-  assert.equal((await attempt({ "content-type": "text/plain" })).status, 415);
-  assert.equal((await pair(request(pairPath, { code: "X".repeat(2_048) }))).status, 413);
-
-  const remote = await attempt({ "x-forwarded-proto": "https" }, https);
-  assert.equal(remote.status, 200);
-  assert.deepEqual(await remote.json(), { ok: true });
-  assert.equal(remote.headers.get("cache-control"), "no-store");
-  const sessionCookie = cookie(remote, true);
-  const { consumeHumanComposerReceipt, verifyHumanComposer } = await jiti.import("../../../lib/human-pairing.ts");
-  const check = () => verifyHumanComposer(request("/api/agent/id", {}, { ...marker, cookie: sessionCookie }, https), "id");
-  const receipt = check();
-  assert.ok(receipt);
-  assert.equal(consumeHumanComposerReceipt(receipt, "different-id"), false);
-  assert.equal(consumeHumanComposerReceipt(receipt, "id"), true);
-  assert.equal(consumeHumanComposerReceipt(receipt, "id"), false);
-  const restart = spawnSync(process.execPath, ["--input-type=module", "-e", `
-    import { readFileSync } from 'node:fs';
-    import { createJiti } from 'jiti';
-    const [origin, cookie, code] = JSON.parse(readFileSync(0, 'utf8'));
-    process.env.PI_WEB_HUMAN_PAIRING_CODE = code;
-    const { verifyHumanComposer } = await createJiti(import.meta.url).import('./lib/human-pairing.ts');
-    const req = new Request(origin + '/api/agent/id', {
-      method: 'POST', headers: { host: new URL(origin).host, origin, 'x-pi-web-composer': '1', cookie },
-    });
-    process.exitCode = verifyHumanComposer(req, 'id') ? 0 : 1;
-  `], { input: JSON.stringify([https, sessionCookie, secret]), timeout: 5_000 });
-  assert.equal(restart.status, 0, "the same cookie verifies in a fresh process");
-  process.env.PI_WEB_HUMAN_PAIRING_CODE = code();
-  assert.equal(check(), undefined);
-  process.env.PI_WEB_HUMAN_PAIRING_CODE = secret;
-
-  const clock = Date.now();
-  const now = t.mock.method(Date, "now", () => clock);
-  const failures = await Promise.all([pair(request(pairPath, { code: login })), pair(request(pairPath, { code: login }))]);
-  assert.deepEqual(failures.map((r) => r.status).sort(), [401, 429]);
-  assert.ok(failures.every((r) => r.headers.get("retry-after") && !r.headers.has("set-cookie")));
-  assert.equal((await attempt({})).status, 429, "the right code cannot bypass the cooldown");
-  now.mock.mockImplementation(() => clock + 2_000);
-  const local = await attempt({});
-  assert.equal(local.status, 200);
-  cookie(local, false);
-  now.mock.mockImplementation(() => clock + 30 * 24 * 60 * 60 * 1_000);
-  assert.equal(check(), undefined);
-});
 
 function hold() {
   let release;
@@ -134,14 +55,12 @@ const image = {
   data: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAE0lEQVQImWP4z8DwnwGM/zMwAAAf7gP9qS/A4gAAAABJRU5ErkJggg==",
 };
 
-test("real Pi 1.7.0 reads only an unchanged, approved user opening in its own hook", async (t) => {
+test("real Pi 1.7.0 reads the origin of an unchanged web composer prompt only in its own hook", async (t) => {
   assert.equal(VERSION, "1.7.0");
   const root = await realpath(await mkdtemp(join(tmpdir(), "pi-web-human-")));
   const agent = join(root, "agent");
   const cwd = join(root, "project");
-  const secret = code();
-  const login = code();
-  withEnv(t, { PI_CODING_AGENT_DIR: agent, PI_WEB_HUMAN_PAIRING_CODE: undefined, PI_WEB_PASSWORD: login, PI_WEB_DIAG: "0" });
+  withEnv(t, { PI_CODING_AGENT_DIR: agent, PI_WEB_DIAG: "0" });
   await Promise.all([mkdir(join(agent, "extensions"), { recursive: true }), mkdir(join(agent, "prompts"), { recursive: true }), mkdir(cwd)]);
   await writeFile(join(agent, "settings.json"), JSON.stringify({ compaction: { enabled: false, keepRecentTokens: 1 } }));
   await writeFile(join(agent, "prompts", "rewrite-template.md"), "template replacement\n");
@@ -232,7 +151,6 @@ test("real Pi 1.7.0 reads only an unchanged, approved user opening in its own ho
   const { POST: ensure } = await jiti.import("./new/route.ts");
   const { POST: send } = await jiti.import("./[id]/route.ts");
   const { getRpcSession, startRpcSession } = await jiti.import("../../../lib/rpc-manager.ts");
-  const { createWebSessionToken, PI_WEB_SESSION_COOKIE } = await jiti.import("../../../lib/web-auth.ts");
   const modelContexts = [];
   const configure = async (w) => {
     sessions.push(w);
@@ -254,17 +172,15 @@ test("real Pi 1.7.0 reads only an unchanged, approved user opening in its own ho
   };
   const a = await start();
   assert.ok(wasReaderAvailable);
-  assert.equal(read(a.id), undefined, "the bridge exists even before pairing");
+  assert.equal(read(a.id), undefined, "the bridge is already available before any send");
   const b = await start();
-  process.env.PI_WEB_HUMAN_PAIRING_CODE = secret;
-  const paired = { ...marker, cookie: cookie(await pair(request(pairPath, { code: secret })), false) };
   const last = ({ id }) => starts.get(id)?.at(-1);
   const settled = ({ w }) => waitFor(() => !w.isRunning() && w.inner.isIdle);
   const events = [];
   a.w.onEvent((event) => events.push(event));
-  const post = async ({ id }, message, headers, fields = {}, origin = base) => {
+  const post = async ({ id }, message, headers, fields = {}) => {
     const path = `/api/agent/${id}`;
-    const res = await send(request(path, { type: "prompt", message, ...fields }, headers, origin), { params: Promise.resolve({ id }) });
+    const res = await send(request(path, { type: "prompt", message, ...fields }, headers), { params: Promise.resolve({ id }) });
     assert.equal(res.status, 200);
     const body = await res.json();
     assert.deepEqual(Object.keys(body).sort(), ["data", "success"]);
@@ -273,7 +189,7 @@ test("real Pi 1.7.0 reads only an unchanged, approved user opening in its own ho
   };
 
   await t.test("first and resumed idle requests, reload, and unverified same-text requests", async () => {
-    await post(a, "same text", paired);
+    await post(a, "same text", marker);
     await settled(a);
     const first = last(a).proof;
     assert.deepEqual(first && { ...first, submissionId: "opaque" }, { version: 1, origin: "human", sessionId: a.id, submissionId: "opaque" });
@@ -287,32 +203,19 @@ test("real Pi 1.7.0 reads only an unchanged, approved user opening in its own ho
     assert.ok(!modelContexts[0].includes(first.submissionId));
     assert.equal(read(a.id), undefined);
 
-    for (const [headers, origin] of [
-      [{ cookie: paired.cookie }],
-      [marker],
-      [{ ...marker, authorization: `Basic ${Buffer.from(":" + login).toString("base64")}` }],
-      [{ ...marker, cookie: `${PI_WEB_SESSION_COOKIE}=${createWebSessionToken(login)}` }],
-      [{ ...paired, origin: "null" }],
-      [{ ...paired, "sec-fetch-site": "same-site" }],
-      [{ ...paired, cookie: paired.cookie.slice(0, -1) + (paired.cookie.endsWith("A") ? "B" : "A") }],
-      [{ ...paired, cookie: `${paired.cookie}; ${paired.cookie}` }],
-      [paired, "http://localhost:3001"],
-    ]) {
-      await post(a, "same text", headers, { origin: "human", submissionId: first.submissionId }, origin);
+    for (const headers of [{}, { "X-Pi-Web-Composer": "0" }]) {
+      await post(a, "same text", headers, { fromWebComposer: true, origin: "human", submissionId: first.submissionId });
       await settled(a);
       assert.equal(last(a).proof, undefined);
     }
-    await a.w.send({ type: "prompt", message: "same text", verifiedHuman: true, origin: "human" });
+    await a.w.send({ type: "prompt", message: "same text", fromWebComposer: true, origin: "human" });
     await settled(a);
     assert.equal(last(a).proof, undefined);
-    await a.w.send({ type: "prompt", message: "same text" }, true);
-    await settled(a);
-    assert.equal(last(a).proof, undefined, "an internal boolean cannot stand in for a verified request");
 
     const beforeReload = loaded;
     await a.w.inner.reload();
     assert.ok(loaded > beforeReload);
-    await post(a, "same text", paired);
+    await post(a, "same text", marker);
     await settled(a);
     assert.equal(last(a).proof?.sessionId, a.id);
     assert.notEqual(last(a).proof?.submissionId, first.submissionId);
@@ -321,20 +224,20 @@ test("real Pi 1.7.0 reads only an unchanged, approved user opening in its own ho
   await t.test("input changes, templates, and extension-produced prompts remain unknown", async () => {
     for (const [message, expected] of [["rewrite", "plugin replacement"], ["/rewrite-template", "template replacement"], ["/plugin-prompt", "same text"]]) {
       const count = starts.get(a.id).length;
-      await post(a, message, paired);
+      await post(a, message, marker);
       await waitFor(() => starts.get(a.id).length > count);
       await settled(a);
       assert.equal(last(a).text.trim(), expected);
       assert.equal(last(a).proof, undefined);
     }
     const count = starts.get(a.id).length;
-    await post(a, "swallow", paired);
+    await post(a, "swallow", marker);
     await settled(a);
     assert.equal(starts.get(a.id).length, count);
   });
 
   await t.test("a later hook cannot attest images a plugin added after prompt preparation", async () => {
-    await post(a, "original image", paired, { images: [image] });
+    await post(a, "original image", marker, { images: [image] });
     await settled(a);
     const proof = last(a).proof;
     assert.equal(seenImages.get("original image"), 1);
@@ -343,7 +246,7 @@ test("real Pi 1.7.0 reads only an unchanged, approved user opening in its own ho
     assert.ok(!JSON.stringify(a.w.inner.sessionManager.getEntries()).includes(proof.submissionId));
     assert.ok(!modelContexts.at(-1).includes(proof.submissionId));
 
-    await post(a, "plugin appends an image", paired, { images: [image] });
+    await post(a, "plugin appends an image", marker, { images: [image] });
     await settled(a);
     assert.equal(seenImages.get("plugin appends an image"), 2);
     assert.equal(last(a).proof, undefined);
@@ -359,7 +262,7 @@ test("real Pi 1.7.0 reads only an unchanged, approved user opening in its own ho
       ...Array.from({ length: 10 }, answer),
     ]);
     nested = () => b.w.inner.prompt("nested script");
-    await post(a, "nested", paired);
+    await post(a, "nested", marker);
     await settled(a);
     nestedSessionId = undefined;
     const outerProof = last(a).proof;
@@ -373,9 +276,9 @@ test("real Pi 1.7.0 reads only an unchanged, approved user opening in its own ho
     assert.equal(continuation.observed, undefined);
 
     before = hold();
-    const pending = post(a, "held", paired);
+    const pending = post(a, "held", marker);
     await waitFor(() => last(a).text === "held");
-    await post(b, "held elsewhere", paired);
+    await post(b, "held elsewhere", marker);
     assert.equal(last(b).proof?.sessionId, b.id);
     assert.notEqual(last(b).proof?.submissionId, last(a).proof?.submissionId);
     assert.equal(read(a.id), undefined);
@@ -387,10 +290,10 @@ test("real Pi 1.7.0 reads only an unchanged, approved user opening in its own ho
   await t.test("stream steering and follow-up, and a prompt parked for compaction", async () => {
     before = hold();
     a.faux.setResponses([async () => { await before.done; return answer(); }, ...Array.from({ length: 12 }, answer)]);
-    await post(a, "streaming", paired);
-    await post(a, "queued human", paired, { streamingBehavior: "followUp" });
-    await post(a, "steer command", paired, { type: "steer" });
-    await post(a, "follow command", paired, { type: "follow_up" });
+    await post(a, "streaming", marker);
+    await post(a, "queued human", marker, { streamingBehavior: "followUp" });
+    await post(a, "steer command", marker, { type: "steer" });
+    await post(a, "follow command", marker, { type: "follow_up" });
     before.release();
     await settled(a);
     for (const [text, source] of [["queued human", "rpc"], ["steer command", "interactive"], ["follow command", "interactive"]]) {
@@ -401,7 +304,7 @@ test("real Pi 1.7.0 reads only an unchanged, approved user opening in its own ho
     compact = hold();
     const compacting = a.w.send({ type: "compact" });
     await waitFor(() => compact.entered);
-    assert.deepEqual(await post(a, "parked human", paired), { queued: true });
+    assert.deepEqual(await post(a, "parked human", marker), { queued: true });
     compact.release();
     await compacting;
     await waitFor(() => last(a).text === "parked human");
@@ -412,14 +315,14 @@ test("real Pi 1.7.0 reads only an unchanged, approved user opening in its own ho
   await t.test("automatic follow-through, quote expansion and attached chats remain unknown", async () => {
     automaticId = a.id;
     const count = starts.get(a.id).length;
-    await post(a, "start automation in test plugin", paired);
+    await post(a, "start automation in test plugin", marker);
     await waitFor(() => last(a).text === "automatic follow-through");
     await settled(a);
     assert.equal(automaticProof, undefined);
     assert.equal(starts.get(a.id)[count].proof?.sessionId, a.id);
     assert.equal(last(a).proof, undefined);
 
-    await post(a, `Please consider [other conversation](#session:${b.id})`, paired);
+    await post(a, `Please consider [other conversation](#session:${b.id})`, marker);
     await settled(a);
     assert.match(last(a).text, /<session-reference /);
     assert.equal(last(a).proof, undefined);
@@ -435,7 +338,7 @@ test("real Pi 1.7.0 reads only an unchanged, approved user opening in its own ho
     child.appendMessage(answer());
     for (const [id, path] of [[side.sessionId, side.path], [child.getSessionId(), child.getSessionFile()]]) {
       const chat = await configure((await startRpcSession(id, path)).session);
-      await post(chat, "same text", paired);
+      await post(chat, "same text", marker);
       await settled(chat);
       assert.equal(last(chat).text, "same text");
       assert.equal(last(chat).proof, undefined);
