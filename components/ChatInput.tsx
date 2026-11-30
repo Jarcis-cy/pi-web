@@ -56,7 +56,7 @@ export interface AttachedImage {
 }
 
 interface Props {
-  onSend: (message: string, images?: AttachedImage[]) => void;
+  onSend: (message: string, images?: AttachedImage[], composerGesture?: boolean) => void;
   onAbort: () => void;
   onSteer?: (message: string, images?: AttachedImage[]) => void;
   /** Sends the draft to a new side chat instead of the running agent. */
@@ -1480,7 +1480,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     }
   }, [attachedImages.length, clearInput, onBuiltinCommand]);
 
-  const handleSend = useCallback(async () => {
+  const handleSend = useCallback(async (composerGesture = false) => {
     const msg = value.trim();
     const references = attachedReferencesRef.current;
     if (!msg && !attachedImages.length && !references.length) return;
@@ -1492,7 +1492,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     clearInput();
     // The chips become `[title](#session:id)` tokens at the end of the message,
     // the one form the server expands (lib/session-reference.ts).
-    onSend(withSessionReferences(msg, references), attachedImages.length ? attachedImages : undefined);
+    onSend(withSessionReferences(msg, references), attachedImages.length ? attachedImages : undefined, composerGesture && !msg.startsWith("/") ? true : undefined);
   }, [value, attachedImages, isStreaming, runBuiltinCommand, onSend, clearInput, onAudioUnlock]);
 
   const slashQuery = !compact && value.startsWith("/") && !/\s/.test(value.slice(1))
@@ -2196,7 +2196,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         if (isStreaming && (onSteer || onFollowUp)) {
           sendQueued((e.altKey && onFollowUp) || !onSteer ? "followup" : "steer");
         } else {
-          handleSend();
+          void handleSend(e.isTrusted);
         }
       }
     },
@@ -3252,7 +3252,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
             </div>
           ) : (
             <button
-              onClick={handleSend}
+              onClick={(event) => { void handleSend(event.isTrusted); }}
               disabled={!value.trim() && !attachedImages.length}
               title={t("chat.send")}
               aria-label={t("chat.send")}

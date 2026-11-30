@@ -49,11 +49,11 @@ export function agentStatusUrl(sessionId: string): string {
 export async function sendAgentCommand<T = unknown>(
   sessionId: string,
   command: Record<string, unknown>,
-  options?: { signal?: AbortSignal },
+  options?: { signal?: AbortSignal; composerGesture?: boolean },
 ): Promise<T> {
   const res = await fetch(`/api/agent/${encodeURIComponent(sessionId)}`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...(options?.composerGesture ? { "X-Pi-Web-Composer": "1" } : {}) },
     body: JSON.stringify(command),
     signal: options?.signal,
   });

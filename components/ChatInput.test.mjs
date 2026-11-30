@@ -71,6 +71,7 @@ test("follow-up shortcuts preserve newline, IME, mobile and completion behavior"
     ["Alt+Enter follows up", { altKey: true }, {}, "followup"],
     ["idle Alt+Enter sends", { altKey: true }, { isStreaming: false }, "send"],
     ["Shift+Enter inserts a newline", { shiftKey: true }, {}, "native"],
+    ["trusted Enter sends", { isTrusted: true }, { isStreaming: false }, "send"],
     ["Alt+Shift+Enter keeps native behavior", { altKey: true, shiftKey: true }, {}, "native"],
     ["composition ref blocks sending", { altKey: true }, { isComposingRef: { current: true } }, "native"],
     ["native composition blocks sending", { altKey: true, nativeEvent: { isComposing: true } }, {}, "native"],
@@ -107,6 +108,7 @@ test("follow-up shortcuts preserve newline, IME, mobile and completion behavior"
   ];
   for (const [name, keys, state, expected] of cases) {
     let action = "native";
+    let gesture;
     const handler = script.runInNewContext({
       Date: { now: () => 1000 },
       COMPOSITION_END_ENTER_GRACE_MS: 100,
@@ -120,7 +122,7 @@ test("follow-up shortcuts preserve newline, IME, mobile and completion behavior"
       atMenuOpen: false, atQuery: null, atMatches: [{}], atActiveIndex: 0,
       hashMenuOpen: false, hashQuery: null, hashMatches: [], hashActiveIndex: 0, applyHashCompletion() { action = "hash"; },
       onSteer() {}, onFollowUp() {},
-      sendQueued(mode) { action = mode; }, handleSend() { action = "send"; },
+      sendQueued(mode) { action = mode; }, handleSend(value) { action = "send"; gesture = value; },
       applySlashCommand() { action = "slash"; },
       submitsSlashCommandOnEnter, value: "", setSlashMenuOpen() {},
       applyAtCompletion() { action = "file"; },
@@ -134,6 +136,8 @@ test("follow-up shortcuts preserve newline, IME, mobile and completion behavior"
       ...keys,
     });
     assert.equal(action, expected, name);
+    if (name === "idle Alt+Enter sends") assert.equal(gesture, undefined, "synthetic events do not gain a gesture");
+    if (name === "trusted Enter sends") assert.equal(gesture, true);
   }
 });
 
@@ -872,6 +876,36 @@ test("handleSend lets a handled /mcp through while streaming and sends an unowne
   assert.deepEqual(await run("/mcp login", { isStreaming: true, handled: false }), { builtin: [], sent: [] });
 });
 
+test("send button forwards only the click's trusted flag", () => {
+  const source = ts.createSourceFile("ChatInput.tsx", readFileSync(new URL("./ChatInput.tsx", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  function find(node) {
+    if (ts.isJsxAttribute(node) && node.name.getText(source) === "onClick" && node.initializer?.getText(source).includes("handleSend(event.isTrusted)")) return node.initializer.expression;
+    return ts.forEachChild(node, find);
+  }
+  const expression = find(source);
+  assert.ok(expression);
+  const calls = [];
+  const click = new Script(ts.transpileModule(expression.getText(source), { compilerOptions: { target: ts.ScriptTarget.ES2020 } }).outputText).runInNewContext({ handleSend: (value) => calls.push(value) });
+  click({ isTrusted: true });
+  click({ isTrusted: false });
+  assert.deepEqual(calls, [true, false]);
+});
+test("composer gesture stays local to ordinary submissions", async () => {
+  async function send(value, gesture) {
+    let received;
+    const callback = chatInputCallback("handleSend", {
+      value, attachedImages: [], attachedReferencesRef: { current: [] },
+      withSessionReferences: (text) => text, isStreaming: false,
+      offersBuiltinSlashCommandWhileStreaming, runBuiltinCommand: async () => false,
+      onAudioUnlock: undefined, clearInput() {}, onSend: (...args) => { received = args; },
+    });
+    await callback(gesture);
+    return received[2];
+  }
+  assert.equal(await send("hello", true), true);
+  assert.equal(await send("hello", false), undefined);
+  assert.equal(await send("/command", true), undefined);
+});
 test("restores text and base64 images when editing a user message", () => {
   const message = {
     role: "user",

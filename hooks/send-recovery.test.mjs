@@ -57,6 +57,7 @@ async function setup({ fresh = false, context } = {}) {
     response: Promise.withResolvers(),
     outcome: "network",
   };
+  const requests = [];
   globalThis.EventSource = class {
     readyState = 0;
     onmessage = null;
@@ -70,6 +71,7 @@ async function setup({ fresh = false, context } = {}) {
   };
   const state = () => ({ running: server.running, state: { isStreaming: server.running, isPromptRunning: server.running } });
   globalThis.fetch = async (requestUrl, init = {}) => {
+    if (init.body) requests.push({ url: requestUrl, command: JSON.parse(init.body), headers: new Headers(init.headers) });
     const url = requestUrl.replace("?systemPrompt=0", "");
     if (url.startsWith("/api/models")) return json({ models: {}, modelList: [] });
     if (url === "/api/agent/new") return json({ sessionId: sid });
@@ -144,7 +146,7 @@ async function setup({ fresh = false, context } = {}) {
     // A cached view would open the next test's session on this one's messages.
     for (const key of ["A", "s1"]) deleteSessionViewSnapshot(key);
   };
-  return { hook, sid, server, prompts, connect, tick, emit, answer, notices, bubble, cachedBubble, unmount, teardown };
+  return { hook, sid, server, prompts, requests, connect, tick, emit, answer, notices, bubble, cachedBubble, unmount, teardown };
 }
 
 async function withSetup(options, body) {
@@ -172,6 +174,29 @@ async function sendNormal(env) {
   return { sending };
 }
 
+
+for (const fresh of [true, false]) {
+  for (const gesture of [true, false]) {
+    test(`${fresh ? "new" : "existing"} session ${gesture ? "composer" : "programmatic"} prompt header`, async () => {
+      await withSetup({ fresh }, async (env) => {
+        const sending = env.hook.result.handleSend("first submission", undefined, gesture || undefined);
+        await settle();
+        await env.connect();
+        const prompt = env.requests.find(({ command }) => command.type === "prompt");
+        assert.ok(prompt);
+        assert.equal(prompt.url, `/api/agent/${env.sid}`);
+        assert.equal(prompt.headers.get("X-Pi-Web-Composer"), gesture ? "1" : null);
+        if (fresh) {
+          const ensure = env.requests.find(({ command }) => command.type === "ensure_session");
+          assert.ok(ensure);
+          assert.equal(ensure.headers.get("X-Pi-Web-Composer"), null);
+        }
+        await env.answer("accepted");
+        await sending;
+      });
+    });
+  }
+}
 for (const outcome of ["network", "proxy503"]) {
   test(`normal send, ${outcome}: the bubble stays, the text comes back once an idle server shows it never arrived`, async () => {
     await withSetup({}, async (env) => {

@@ -74,6 +74,8 @@ import type { DebugMcpHost, DebugSessionLifecycle, DebugWrapperSnapshot } from "
 import { mcpPromptPreparation, type McpCommandCandidate } from "./mcp-command";
 import { createReadOnlyMcpPolicyExtension, createSubagentMcpPolicyExtension } from "./mcp-read-only-policy";
 import { createSubagentSkillsBinding } from "./subagent-skills";
+import { consumeHumanComposerReceipt, type HumanComposerReceipt } from "./human-pairing";
+import { installHumanSubmissionBridge, markHumanPromptOptions } from "./human-submission";
 import { isNestedToolExecutionEvent, liveToolExecutionEvent, parallelToolCallIds } from "./agent-event-wire";
 import { collectStartupIssues, extensionErrorMessage, limitStartupNotices, type StartupIssue } from "./startup-issues";
 import { collectLiveAssistantNotices, readNoticeSettings, shownNotices, withSessionPrices } from "./transcript-notices-server";
@@ -466,6 +468,7 @@ export class AgentSessionWrapper {
     public readonly inner: AgentSessionLike,
     options: AgentSessionWrapperOptions = {},
   ) {
+    installHumanSubmissionBridge();
     this.exactSystemPrompt = options.exactSystemPrompt;
     this.chatOnly = options.chatOnly ?? false;
     this.onAgentRunComplete = options.onAgentRunComplete;
@@ -1471,7 +1474,7 @@ export class AgentSessionWrapper {
     }
   }
 
-  async send(command: Record<string, unknown>): Promise<unknown> {
+  async send(command: Record<string, unknown>, verifiedHuman?: HumanComposerReceipt): Promise<unknown> {
     const type = command.type as string;
     // A status read (the chat's reconciliation, every few seconds while it runs) would hide the
     // last command that did something; it never resets the idle timer either.
@@ -1637,7 +1640,7 @@ export class AgentSessionWrapper {
           if (!streamingBehavior) this.lastRunAborted = false;
           let prompt: Promise<void>;
           try {
-            prompt = this.inner.prompt(promptMessage, {
+            const promptOptions: NonNullable<Parameters<AgentSessionLike["prompt"]>[1]> = {
               ...(promptImages?.length ? { images: promptImages } : {}),
               ...(streamingBehavior ? { streamingBehavior } : {}),
               source: "rpc",
@@ -1649,7 +1652,15 @@ export class AgentSessionWrapper {
                 if (disposition === "started") this.recordModelOnBranch();
                 acceptPreflight();
               },
-            });
+            };
+            // `verifiedHuman` comes from the route, never the command object. Do not
+            // attribute a quoted session transcript, child chat, or queued delivery.
+            if (!this.suppressCompletionNotifications && !this.sideChat && !streamingBehavior
+              && this.manualCompactionWork.size === 0 && promptMessage === command.message
+              && consumeHumanComposerReceipt(verifiedHuman, this.sessionId)) {
+              markHumanPromptOptions(this.inner, promptOptions);
+            }
+            prompt = this.inner.prompt(promptMessage, promptOptions);
           } catch (error) {
             finishPrompt();
             throw error;
